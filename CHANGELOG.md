@@ -26,6 +26,8 @@ The dependency check (`tools/audit.py`, run by CI every week and on every change
 - 「色なじみ自動補正」を押すたびに、補正の値が揺れていた（補正済みの口の色から推定し、その値を補正前の口に当て直していたため）。今は補正前の口の色から推定するので、同じ場面なら何度押しても同じ値になる。
 - 実行中（ライブ・解析など）にメインの窓を「×」で閉じると、子のプロセス（ライブの窓とマイク・解析など）が数分残り、ライブ用の一時フォルダが `%TEMP%` に残っていた。今は、実行中なら「止めて終了しますか？」と聞き、止めて一時フォルダを消してから閉じる。② の後の確認の再生（OpenCV の窓）も、そのとき止まる。
 - Windows で「① 解析→キャリブ」をするたびに、`%TEMP%\auto_mouth_track_*` に解析の候補のファイルが残っていた（開いたままのファイルは消せないため）。
+- 口PNG素材を作る画面で、「候補に口形を自動割当」・候補のサムネイル・プレビューの更新・自動切り抜きが、それぞれ候補のフレームを 1 枚ずつシークして読み直していたため、キーフレームの少ない大きな動画で画面が止まっていた（2160×3900 の動画の 20 候補で 13 秒ずつ）。今は、フレームの順にまとめて読み（近いフレームへは前へ読み進める）、読んだ口の画像を使い回す（同じ動画で 1.3 秒、2 回目からは待ち無し）。
+- 口PNG素材を作る画面で、顔検出が失敗した時の案内（重みの取り直しの方法など）が表示されず、「Face detector failed:」だけになっていた（顔検出は案内を stdout に出すのに、stderr だけを見ていたため）。今は両方の最後の行を出し、子の出力を UTF-8 にそろえる。
 - 「② 口消し動画生成」の後に「mouthフォルダを選択」で口の素材を選び直すと、背景の動画が口消し動画から元の動画に戻り、「③ ライブ実行」で口が二重になっていた。今は、口のフォルダを選んでも背景の口消し動画はそのまま残る（動画の欄を別の動画に書き換えていた時だけ、新しい動画として扱う）。
 - 「③ ライブ実行」の感情の自動切替が、無音で neutral に戻る時のほかは、切り替わっていなかった（2026-04-10 の更新から。リリースでは v0.1.2）。感情の推定の確信度（1 位と 2 位の確率の差）は、声の間は 0.1188 までしか上がらないのに、0.12（GUI）・0.45（ランタイムの既定）より低い推定を捨てていた。v1.1 より前と同じく確信度では捨てず、推定の側の切り替えの幅と保持時間で決める（`--emotion-min-conf` の既定は 0）。
 - 感情の保持時間（同じ感情を保つ時間・次の感情が続くのを待つ時間）が、実際の 2〜2.5 倍の速さで過ぎていた。0.1 秒ごとに直前 0.25 秒の音を見て、そのたびに 0.25 秒進めていた。今は、新しく届いた音の分だけ進める。声の高さの計算も、推定のたびに描画のスレッドで約 10 ms かかっていたのを、同じ結果のまま約 2 ms にした。
@@ -46,6 +48,8 @@ Moving the coverage slider (口消し範囲) did not save it, so the value was l
 Pressing the live "auto mouth colour" button again after a while froze the live window (about 10 seconds a minute later, with the bundled 1080p sample) and the GUI gave up after 5 seconds: every frame in between was decoded. It now seeks to the frame shown in the preview (about 0.1 s), which the first press also uses instead of the first frame of the video. The result also changed every time the button was pressed, because the colour was measured on the already adjusted mouth and then applied to the original one; it is now measured on the original mouth, so the same scene gives the same values.
 
 Closing the main window (×) while something was running left the child process (the live window and microphone, the analysis, ...) running for minutes and the live temp folder in `%TEMP%`; it now asks whether to stop, stops it and removes the folder before closing (the playback after ② stops too). On Windows every analysis also left a candidate track in `%TEMP%\auto_mouth_track_*`, because the file was still open when the folder was removed.
+
+In the mouth sprite tool, auto assign, the candidate thumbnails, the preview and auto crop each seeked to every candidate frame again, which froze the window on large clips with few key frames (13 s each for 20 candidates on a 2160x3900 clip); the frames are now read in order, reading forward between nearby ones, and the mouth patches are shared (1.3 s, then no wait). When the face detector failed, the tool only showed "Face detector failed:", because the detector prints its advice (such as how to get the weights again) to stdout and only stderr was shown; both are shown now, and the child's output is UTF-8.
 
 Choosing the mouth folder again after "② 口消し動画生成" switched the background back from the mouthless video to the original one, so "③ ライブ実行" showed two mouths. Choosing the mouth folder now keeps the mouthless background (unless the video field was changed to a different video).
 
