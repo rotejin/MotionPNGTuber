@@ -22,6 +22,8 @@ The dependency check (`tools/audit.py`, run by CI every week and on every change
 - 顔の追跡（`face_track_anime_detector.py`）が、動画のヘッダのフレーム数をそのまま使っていた。ヘッダの数が 0 だと空のトラックを保存して正常に終わり、多いと末尾に空の位置が付き、少ないと残りを解析せず、生の H.264 などの壊れた値では落ちていた。今は、実際に読めたフレームの数でトラックを作り、1 枚も読めなければエラーにする（普通の MP4・MKV・WebM では、ヘッダの数は正しかった）。
 - 「口消し範囲」のスライダーを動かしても保存されず、「キャリブのみ」や「③ ライブ実行」だけをして閉じると、次に開いた時に値が戻っていた。今は、ほかのスライダーと同じく、動かすたびに保存する。
 - ライブのランタイムを直接動かす時に、`--loop-video=clip.mp4` のように `=` で書く（または `--loop-vid` のように省いて書く）と、パスを渡していないとみなして前回の GUI のセッションを読み、渡した動画を置き換えていた（GUI からの起動には関係しない）。
+- ライブ実行中の「色なじみ自動補正」を、少し時間をおいてもう一度押すと、ライブの画面が止まり（見本の 1080p の動画で、60 秒後なら約 10 秒）、GUI は 5 秒で失敗と出していた。間の全部のフレームを順に読んでいたため。今は、プレビューに出ているフレームへ 1 回シークして読む（約 0.1 秒）。1 回目も、プレビューと違う先頭のフレームで推定していたのを、出ているフレームにした。
+- 「色なじみ自動補正」を押すたびに、補正の値が揺れていた（補正済みの口の色から推定し、その値を補正前の口に当て直していたため）。今は補正前の口の色から推定するので、同じ場面なら何度押しても同じ値になる。
 - 「② 口消し動画生成」の後に「mouthフォルダを選択」で口の素材を選び直すと、背景の動画が口消し動画から元の動画に戻り、「③ ライブ実行」で口が二重になっていた。今は、口のフォルダを選んでも背景の口消し動画はそのまま残る（動画の欄を別の動画に書き換えていた時だけ、新しい動画として扱う）。
 - 「③ ライブ実行」の感情の自動切替が、無音で neutral に戻る時のほかは、切り替わっていなかった（2026-04-10 の更新から。リリースでは v0.1.2）。感情の推定の確信度（1 位と 2 位の確率の差）は、声の間は 0.1188 までしか上がらないのに、0.12（GUI）・0.45（ランタイムの既定）より低い推定を捨てていた。v1.1 より前と同じく確信度では捨てず、推定の側の切り替えの幅と保持時間で決める（`--emotion-min-conf` の既定は 0）。
 - 感情の保持時間（同じ感情を保つ時間・次の感情が続くのを待つ時間）が、実際の 2〜2.5 倍の速さで過ぎていた。0.1 秒ごとに直前 0.25 秒の音を見て、そのたびに 0.25 秒進めていた。今は、新しく届いた音の分だけ進める。声の高さの計算も、推定のたびに描画のスレッドで約 10 ms かかっていたのを、同じ結果のまま約 2 ms にした。
@@ -38,6 +40,8 @@ The dependency check (`tools/audit.py`, run by CI every week and on every change
 With `--debug` (command line only; the GUI does not use it), `erase_mouth_offline.py` did not write the video to `--out` and overwrote the last debug image with it; with `--keep-audio` (as the GUI runs it) the low-tracking-quality warning and `metrics.json` were skipped. The face tracker used the frame count in the video header: 0 saved an empty track and succeeded, a larger number left empty positions at the end, a smaller one left frames unanalysed, and the garbage value of a raw H.264 stream crashed it. It now uses the frames actually read, and fails if none can be read (the header was right for ordinary MP4, MKV and WebM files).
 
 Moving the coverage slider (口消し範囲) did not save it, so the value was lost after only calibrating or running live; it is saved like the other sliders now. When the live runtime is started by hand, a path given as `--loop-video=clip.mp4` (or an abbreviation such as `--loop-vid`) was not noticed, and the last GUI session replaced it (starting from the GUI was not affected). The runtime also creates its temporary result file with `mkstemp`, as the GUI does.
+
+Pressing the live "auto mouth colour" button again after a while froze the live window (about 10 seconds a minute later, with the bundled 1080p sample) and the GUI gave up after 5 seconds: every frame in between was decoded. It now seeks to the frame shown in the preview (about 0.1 s), which the first press also uses instead of the first frame of the video. The result also changed every time the button was pressed, because the colour was measured on the already adjusted mouth and then applied to the original one; it is now measured on the original mouth, so the same scene gives the same values.
 
 Choosing the mouth folder again after "② 口消し動画生成" switched the background back from the mouthless video to the original one, so "③ ライブ実行" showed two mouths. Choosing the mouth folder now keeps the mouthless background (unless the video field was changed to a different video).
 
