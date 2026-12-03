@@ -65,16 +65,22 @@ def _acf_pitch_hz(x: np.ndarray, sr: int, fmin: float = 70.0, fmax: float = 400.
     if e < 1e-4:
         return 0.0
 
-    # compute acf
-    acf = np.correlate(x, x, mode="full")[x.size - 1 :]
-    acf0 = float(acf[0] + 1e-12)
-    acf = acf / acf0
-
     # lag bounds
     lag_min = int(sr / float(fmax))
     lag_max = int(sr / float(fmin))
     if lag_max <= lag_min + 2:
         return 0.0
+
+    # compute acf through the FFT, zero-padded so that it does not wrap around.
+    # np.correlate(x, x, "full") gives the same values but costs O(n^2): about
+    # 10 ms for the live runtime's 0.25 s window at 48 kHz, ten times a second
+    # on its render thread.
+    n = int(x.size)
+    nfft = 1 << int(np.ceil(np.log2(2 * n - 1)))
+    spec = np.fft.rfft(x.astype(np.float64), nfft)
+    acf = np.fft.irfft(spec.real * spec.real + spec.imag * spec.imag, nfft)[:n]
+    acf0 = float(acf[0] + 1e-12)
+    acf = acf / acf0
 
     seg = acf[lag_min:lag_max]
     if seg.size < 3:
@@ -130,6 +136,14 @@ class RealtimeEmotionAnalyzer:
 
     Call update(x) repeatedly with short chunks (e.g. 10-50ms to 100ms).
     It maintains internal smoothing + hysteresis state.
+
+    The hold and stability times below are measured on the analyzer's own
+    clock, which update() advances by len(x) / sr, or by advance_sec when the
+    caller passes overlapping windows (see update()).
+
+    info["confidence"] is the gap between the two most likely labels.  The
+    five scores lie close together, so while voiced it stays at or below about
+    0.12; the switch itself is guarded by switch_margin and the times below.
 
     Parameters (tunable):
       sr: sample rate
@@ -192,14 +206,18 @@ class RealtimeEmotionAnalyzer:
         self._hint = Hint(label=label, strength=float(_clamp(strength, 0.0, 1.0)), ttl_sec=float(max(0.0, ttl_sec)))
         self._hint_until = self._t + self._hint.ttl_sec
 
-    def _update_features(self, x: np.ndarray) -> Dict[str, float]:
+    def _update_features(self, x: np.ndarray, advance_sec: Optional[float] = None) -> Dict[str, float]:
         x = np.asarray(x, dtype=np.float32).flatten()
         n = int(x.size)
         if n <= 0:
             return {"rms_db": self._rms_db, "centroid_hz": self._centroid_hz, "pitch_hz": self._pitch_hz, "zcr": self._zcr}
 
-        # time advance
-        dt = float(n) / float(self.sr)
+        # time advance: the chunk length, or the new audio the caller says this
+        # (overlapping) window adds
+        if advance_sec is None:
+            dt = float(n) / float(self.sr)
+        else:
+            dt = max(0.0, float(advance_sec))
         self._t += dt
 
         # raw features
@@ -293,16 +311,24 @@ class RealtimeEmotionAnalyzer:
         }
         return scores, info
 
-    def update(self, x: np.ndarray) -> Tuple[str, Dict[str, float]]:
+    def update(self, x: np.ndarray, advance_sec: Optional[float] = None) -> Tuple[str, Dict[str, float]]:
         """
         Update internal state using audio chunk x.
         Returns (label, info).
 
+        advance_sec: how far the analyzer's clock moves for this call.  Leave
+          it None when the chunks follow one another without overlap (the
+          clock moves by len(x) / sr).  Give the new audio since the last call
+          when x is a sliding window that overlaps it, as the live runtime does
+          (a 0.25 s window about every 0.1 s); otherwise min_hold_sec and
+          cand_stable_sec pass two or three times faster than real time.
+
         info includes:
           rms_db, centroid_hz, pitch_hz, zcr,
-          voiced (0/1), arousal, confidence (0..1), probs for each label.
+          voiced (0/1), arousal, confidence (0..1, about 0.12 at most while
+          voiced), probs for each label.
         """
-        feats = self._update_features(x)
+        feats = self._update_features(x, advance_sec)
         scores, extra = self._score_emotions(feats)
 
         # convert to probabilities
