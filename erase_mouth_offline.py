@@ -49,6 +49,7 @@ import cv2
 import numpy as np
 
 from motionpngtuber.image_io import write_image_file
+from motionpngtuber.track_check import track_video_mismatch_warning
 
 
 def ensure_even_ge2(n: int) -> int:
@@ -326,11 +327,20 @@ def choose_ref_frame(track: Track) -> int:
     return int(idxs[0]) if len(idxs) else 0
 
 
-def mux_audio_ffmpeg(video_no_audio: str, src_video: str, out_path: str) -> bool:
+def mux_audio_ffmpeg(
+    video_no_audio: str,
+    src_video: str,
+    out_path: str,
+    duration: Optional[float] = None,
+) -> bool:
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         return False
-    # Copy video stream, re-encode audio to AAC (safe default), keep shortest.
+    # Copy video stream, re-encode audio to AAC (safe default).
+    # 長さは動画に合わせる。-shortest は、AAC にした音声が動画より数ミリ秒短いと（AAC の
+    # フレームの都合でよくある）、最後の動画フレームを落としていた（ループ動画のつなぎ目で
+    # 1 フレーム飛ぶ）。duration（書いた動画の長さ = 枚数 / fps）がある時は、-t でそこまでに
+    # する（音声の方が長くても、動画より長くしない）。
     cmd = [
         ffmpeg, "-y",
         "-i", video_no_audio,
@@ -340,9 +350,12 @@ def mux_audio_ffmpeg(video_no_audio: str, src_video: str, out_path: str) -> bool
         "-c:v", "copy",
         "-c:a", "aac",
         "-b:a", "192k",
-        "-shortest",
-        out_path,
     ]
+    if duration is not None and duration > 0:
+        cmd += ["-t", f"{float(duration):.6f}"]
+    else:
+        cmd += ["-shortest"]
+    cmd.append(out_path)
     try:
         subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         return True
@@ -466,6 +479,9 @@ def main() -> int:
         raise RuntimeError("invalid video size")
 
     track = load_track(track_path, vid_w, vid_h, policy=args.valid_policy)
+    mismatch = track_video_mismatch_warning(track_path, args.video)
+    if mismatch:
+        print(mismatch)
     N = track.total
 
     if total_frames <= 0:
@@ -775,7 +791,7 @@ def main() -> int:
         # --out が --video と同じ時、先に退避すると、音声を取る元の動画が無くなって
         # 無音の動画になっていた（退避していなくても、読みながら同じファイルに書く）。
         muxed = os.path.join(str(tmp_dir), "with_audio.mp4")
-        ok = mux_audio_ffmpeg(tmp_out, args.video, muxed)
+        ok = mux_audio_ffmpeg(tmp_out, args.video, muxed, duration=frames_written / fps)
         if will_overwrite:
             backup_rename_if_exists(out_path)
         shutil.move(muxed if ok else tmp_out, out_path)

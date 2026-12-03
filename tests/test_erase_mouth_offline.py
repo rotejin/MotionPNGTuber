@@ -10,6 +10,8 @@ from __future__ import annotations
 import contextlib
 import io
 import os
+import shutil
+import subprocess
 import tempfile
 import unittest
 from unittest import mock
@@ -136,7 +138,7 @@ class EraseOutputSafetyTests(unittest.TestCase):
             stack.enter_context(mock.patch.object(erase_mouth_offline.sys, "argv", argv))
             stack.enter_context(contextlib.redirect_stdout(log))
             stack.enter_context(mock.patch.object(
-                erase_mouth_offline, "mux_audio_ffmpeg", side_effect=mux or (lambda *_a: False)))
+                erase_mouth_offline, "mux_audio_ffmpeg", side_effect=mux or (lambda *_a, **_k: False)))
             if capture is not None:
                 stack.enter_context(mock.patch.object(erase_mouth_offline.cv2, "VideoCapture", capture))
             rc = erase_mouth_offline.main()
@@ -147,8 +149,9 @@ class EraseOutputSafetyTests(unittest.TestCase):
         # take the audio from, and the silent video replaced it.
         seen = {}
 
-        def fake_mux(video_no_audio, src_video, out_path):
+        def fake_mux(video_no_audio, src_video, out_path, duration=None):
             seen["src_exists"] = os.path.isfile(src_video)
+            seen["duration"] = duration
             seen["writes_input"] = os.path.abspath(out_path) == os.path.abspath(src_video)
             with open(video_no_audio, "rb") as f, open(out_path, "wb") as g:
                 g.write(f.read() + b"AUDIO")
@@ -157,6 +160,7 @@ class EraseOutputSafetyTests(unittest.TestCase):
         rc, log = self.erase(self.video, "--keep-audio", mux=fake_mux)
 
         self.assertEqual(rc, 0, log)
+        self.assertAlmostEqual(seen.pop("duration"), self.N / 30.0)  # the length of the written video
         self.assertEqual(seen, {"src_exists": True, "writes_input": False})
         with open(self.video, "rb") as f:
             self.assertTrue(f.read().endswith(b"AUDIO"), log)
@@ -213,6 +217,71 @@ class EraseOutputSafetyTests(unittest.TestCase):
         self.assertEqual(rc, 1, log)
         self.assertFalse(os.path.exists(out))
 
+
+
+@unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg is not installed")
+class MuxAudioKeepsEveryFrameTests(unittest.TestCase):
+    """With --keep-audio, the last frame of the video was dropped.
+
+    The audio is re-encoded to AAC, which often ends a few milliseconds before the
+    video; -shortest then cut the video as well, so a loop lost its last frame (a jump
+    where it starts again).  The output now has the length of the written video.
+    """
+
+    FPS, N = 25, 50  # 2.0 s
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = tmp.name
+        self.video = os.path.join(self.dir, "no_audio.mp4")
+        writer = cv2.VideoWriter(self.video, cv2.VideoWriter_fourcc(*"mp4v"), float(self.FPS), (64, 48))
+        self.assertTrue(writer.isOpened())
+        for i in range(self.N):
+            writer.write(np.full((48, 64, 3), i * 4, np.uint8))
+        writer.release()
+
+    def source_with_audio(self, seconds: float) -> str:
+        path = os.path.join(self.dir, f"source_{seconds}.mkv")
+        subprocess.run(
+            [shutil.which("ffmpeg"), "-v", "error", "-y",
+             "-f", "lavfi", "-i", f"testsrc=size=64x48:rate={self.FPS}:duration=2",
+             "-f", "lavfi", "-i", f"sine=frequency=440:sample_rate=48000:duration={seconds}",
+             "-c:v", "mpeg4", "-c:a", "pcm_s16le", path],
+            check=True, capture_output=True,
+        )
+        return path
+
+    def mux(self, audio_seconds: float) -> str:
+        out = os.path.join(self.dir, f"out_{audio_seconds}.mp4")
+        ok = erase_mouth_offline.mux_audio_ffmpeg(
+            self.video, self.source_with_audio(audio_seconds), out, duration=self.N / self.FPS,
+        )
+        self.assertTrue(ok)
+        return out
+
+    @staticmethod
+    def frames(path: str) -> int:
+        cap = cv2.VideoCapture(path)
+        n = 0
+        while cap.read()[0]:
+            n += 1
+        cap.release()
+        return n
+
+    def test_audio_a_little_shorter_than_the_video_keeps_the_last_frame(self):
+        self.assertEqual(self.frames(self.mux(1.99)), self.N)
+
+    def test_longer_audio_does_not_make_the_video_longer(self):
+        out = self.mux(3.0)
+        self.assertEqual(self.frames(out), self.N)
+        ffprobe = shutil.which("ffprobe")
+        if ffprobe:
+            probe = subprocess.run(
+                [ffprobe, "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", out],
+                check=True, capture_output=True, text=True,
+            )
+            self.assertLess(float(probe.stdout), self.N / self.FPS + 0.05)
 
 if __name__ == "__main__":
     unittest.main()

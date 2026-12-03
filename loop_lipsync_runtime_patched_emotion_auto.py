@@ -36,6 +36,7 @@ from collections import deque
 
 import cv2
 import numpy as np
+from motionpngtuber.track_check import track_video_mismatch_warning
 from motionpngtuber.mouth_color_adjust import (
     MouthColorAdjust,
     apply_inspect_boost_3ch,
@@ -1001,6 +1002,10 @@ def run(args) -> None:
     track_path = resolve_track_path(args.track, args.track_calibrated, prefer_calibrated=not args.no_prefer_calibrated)
     print(f"[info] track candidates: base={args.track} calibrated={args.track_calibrated}")
     print(f"[info] resolved track: {track_path}")
+    if track_path:
+        mismatch = track_video_mismatch_warning(track_path, args.loop_video)
+        if mismatch:
+            print(mismatch)
     track_prev = MouthTrack.load(track_path, prev_w, prev_h, policy=args.valid_policy)
     track_full = MouthTrack.load(track_path, full_w, full_h, policy=args.valid_policy) if vid_full is not None else None
     vid_full_auto: BgVideo | None = None
