@@ -356,5 +356,217 @@ class PickMouthDirSessionTests(unittest.TestCase):
         self.assertFalse(_same_video_path(self.source, self.mouthless))
 
 
+class LiveBackgroundTests(unittest.TestCase):
+    """③ ライブ実行の背景動画とトラックは、同じ動画（動画の欄）から決める。
+
+    前は背景を session の video（前に ② をした動画の口消し動画）から、トラックを
+    動画の欄の動画のフォルダから読んでいた。欄に別の動画を打ち込むと、別々の動画の
+    背景とトラックで動き、口の位置が合わなかった。
+    """
+
+    def setUp(self) -> None:
+        import mouth_track_gui.state as state
+
+        self.state = state
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        patcher = mock.patch.object(state, "LAST_SESSION_FILE", os.path.join(tmp.name, "session.json"))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.root = tmp.name
+        self.a = self.make_video("a", "clip_a.mp4", mouthless=True)
+        self.b = self.make_video("b", "clip_b.mp4", mouthless=False)
+        self.mouth_dir = os.path.join(self.root, "mouth")
+        os.mkdir(self.mouth_dir)
+
+    def make_video(self, folder: str, name: str, *, mouthless: bool) -> str:
+        d = os.path.join(self.root, folder)
+        os.mkdir(d)
+        paths = [os.path.join(d, name), os.path.join(d, "mouth_track.npz")]
+        if mouthless:
+            paths.append(os.path.join(d, name.replace(".mp4", "_mouthless.mp4")))
+        for path in paths:
+            with open(path, "wb") as f:
+                f.write(b"x")
+        return paths[0]
+
+    @staticmethod
+    def mouthless(video: str) -> str:
+        return video.replace(".mp4", "_mouthless.mp4")
+
+    def test_resolve_live_background(self):
+        from mouth_track_gui.app import _resolve_live_background
+
+        after_erase = {"video": self.mouthless(self.a), "source_video": self.a}
+        # 同じ動画: session の背景（② の口消し動画）
+        self.assertEqual(_resolve_live_background(after_erase, self.a), (self.mouthless(self.a), True))
+        # 欄が別の動画で、その口消し動画が無い: その動画そのもの（前の動画の口消し動画は使わない）
+        self.assertEqual(_resolve_live_background(after_erase, self.b), (self.b, False))
+        # 欄が別の動画で、その口消し動画がある: その口消し動画
+        self.assertEqual(
+            _resolve_live_background({"video": self.b, "source_video": self.b}, self.a),
+            (self.mouthless(self.a), False),
+        )
+        # source_video が無い古い session
+        self.assertEqual(_resolve_live_background({"video": self.a}, self.a), (self.a, True))
+        self.assertEqual(_resolve_live_background({}, self.b), (self.b, False))
+
+    def run_live(self, field_video: str) -> tuple[dict, mock.Mock]:
+        fake = mock.MagicMock()
+        fake.video_var = DummyVar(field_video)
+        fake.mouth_dir_var = DummyVar(self.mouth_dir)
+        fake.character_var = DummyVar("")
+        fake.audio_device_var = DummyVar(0)
+        fake.audio_device_spec_var = DummyVar("")
+        fake.emotion_preset_var = DummyVar("標準")
+        fake.emotion_hud_var = DummyVar(False)
+        fake._start_worker = lambda fn: fn()
+        fake._resolve_workflow_paths = lambda **kw: App._resolve_workflow_paths(fake, **kw)
+        fake._resolve_loop_video = lambda v: App._resolve_loop_video(fake, v)
+        fake._resolve_mouth_root_value = lambda v: v
+        fake._resolve_character_for_action_value = lambda *_a: "Default"
+        fake._save_session = lambda payload: App._save_session(fake, payload)
+        fake._run_cmd_stream_result.return_value = RunResult(returncode=0, was_stopped=False)
+        plan = SimpleNamespace(
+            session_init={"character": "Default"},
+            steps=[SimpleNamespace(label="ライブ実行", cmd=["python"], cwd=self.root, allow_soft_stop=True)],
+        )
+        with (
+            mock.patch("mouth_track_gui.app.plan_live", return_value=plan) as plan_live,
+            mock.patch("mouth_track_gui.app.resolve_runtime_script", return_value="runtime.py"),
+            mock.patch("mouth_track_gui.app.script_contains", return_value=True),
+            mock.patch("mouth_track_gui.app.create_live_ipc_session"),
+        ):
+            App.on_live_run(fake)
+        fake._show_error.assert_not_called()
+        plan_live.assert_called_once()
+        return plan_live.call_args.kwargs, fake
+
+    def test_same_video_uses_the_mouthless_video_from_erase(self):
+        self.state.save_session({"video": self.mouthless(self.a), "source_video": self.a})
+
+        kw, _fake = self.run_live(self.a)
+
+        self.assertEqual(kw["loop_video"], self.mouthless(self.a))
+        self.assertEqual(kw["track_npz"], os.path.join(os.path.dirname(self.a), "mouth_track.npz"))
+
+    def test_other_video_typed_into_the_field_uses_its_own_background_and_track(self):
+        self.state.save_session({"video": self.mouthless(self.a), "source_video": self.a})
+
+        kw, fake = self.run_live(self.b)
+
+        self.assertEqual(kw["loop_video"], self.b)
+        self.assertEqual(kw["track_npz"], os.path.join(os.path.dirname(self.b), "mouth_track.npz"))
+        logs = " / ".join(str(c.args[0]) for c in fake.log.call_args_list)
+        self.assertIn("背景が口消し前の動画です", logs)
+        # 次の ③ や mouth フォルダの選び直しでも、この動画のままにする
+        sess = self.state.load_session()
+        self.assertEqual((sess["video"], sess["source_video"]), (self.b, self.b))
+        self.assertEqual(sess["character"], "Default")
+
+    def test_pick_video_with_an_existing_mouthless_video_keeps_it_as_background(self):
+        fake = mock.MagicMock()
+        fake.video_var = DummyVar("")
+        fake.mouth_dir_var = DummyVar(self.mouth_dir)
+        fake.coverage_var = DummyVar(0.6)
+        fake.pad_var = DummyVar(2.1)
+        fake.audio_device_var = DummyVar(0)
+        fake.audio_device_spec_var = DummyVar("")
+        fake.character_var = DummyVar("Default")
+        fake.emotion_preset_var = DummyVar("標準")
+        fake.emotion_hud_var = DummyVar(False)
+        fake._save_session = lambda payload: App._save_session(fake, payload)
+        for video, background in ((self.a, self.mouthless(self.a)), (self.b, self.b)):
+            with mock.patch("mouth_track_gui.app.filedialog.askopenfilename", return_value=video):
+                App.on_pick_video(fake)
+            sess = self.state.load_session()
+            self.assertEqual((sess["video"], sess["source_video"]), (background, video))
+
+
+class CloseWindowTests(unittest.TestCase):
+    """Closing the window (×) stops the running step and removes the live temp folder.
+
+    Before, the window closed at once: the worker (a daemon thread) vanished without its
+    finally block, the live window and microphone stayed for minutes and the IPC
+    folder stayed in %TEMP% for good.
+    """
+
+    def make_app(self, *, running: bool):
+        import threading
+
+        worker = mock.Mock()
+        worker.is_alive.return_value = running
+        scheduled = []
+        fake = SimpleNamespace(
+            _closing=False,
+            worker_thread=worker,
+            stop_flag=threading.Event(),
+            runner=mock.Mock(),
+            withdraw=mock.Mock(),
+            destroy=mock.Mock(),
+            _cancel_auto_color_poll=mock.Mock(),
+            _cleanup_live_ipc_session=mock.Mock(),
+            after=lambda _ms, callback: scheduled.append(callback),
+        )
+        fake._close_when_worker_done = lambda deadline: App._close_when_worker_done(fake, deadline)
+        return fake, worker, scheduled
+
+    def close(self, fake, *, answer: bool = True):
+        with mock.patch("mouth_track_gui.app.messagebox.askyesno", return_value=answer) as ask:
+            App._on_close_window(fake)
+        return ask
+
+    def test_closes_at_once_when_nothing_runs(self):
+        fake, _worker, scheduled = self.make_app(running=False)
+        ask = self.close(fake)
+        ask.assert_not_called()
+        fake._cleanup_live_ipc_session.assert_called_once()
+        fake.destroy.assert_called_once()
+        self.assertEqual(scheduled, [])
+
+    def test_answering_no_keeps_everything_running(self):
+        fake, _worker, _scheduled = self.make_app(running=True)
+        ask = self.close(fake, answer=False)
+        ask.assert_called_once()
+        self.assertFalse(fake.stop_flag.is_set())
+        fake.runner.force_stop.assert_not_called()
+        fake.withdraw.assert_not_called()
+        fake.destroy.assert_not_called()
+        self.assertFalse(fake._closing)
+
+    def test_stops_the_child_and_waits_for_the_worker(self):
+        fake, worker, scheduled = self.make_app(running=True)
+        self.close(fake)
+        self.assertTrue(fake.stop_flag.is_set())
+        fake.runner.force_stop.assert_called()
+        fake.withdraw.assert_called_once()
+        fake._cancel_auto_color_poll.assert_called_once()
+        # The worker is still running its finally block: wait with after(), not join().
+        fake.destroy.assert_not_called()
+        self.assertEqual(len(scheduled), 1)
+
+        worker.is_alive.return_value = False
+        scheduled.pop()()
+        fake._cleanup_live_ipc_session.assert_called_once()
+        fake.destroy.assert_called_once()
+
+    def test_closes_after_the_deadline_even_if_the_worker_hangs(self):
+        fake, _worker, scheduled = self.make_app(running=True)
+        with mock.patch("mouth_track_gui.app.time.monotonic", return_value=100.0):
+            self.close(fake)
+        self.assertEqual(len(scheduled), 1)
+        with mock.patch("mouth_track_gui.app.time.monotonic", return_value=103.5):
+            scheduled.pop()()
+        fake._cleanup_live_ipc_session.assert_called_once()
+        fake.destroy.assert_called_once()
+
+    def test_second_close_is_ignored(self):
+        fake, _worker, _scheduled = self.make_app(running=True)
+        fake._closing = True
+        ask = self.close(fake)
+        ask.assert_not_called()
+        fake.destroy.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()
