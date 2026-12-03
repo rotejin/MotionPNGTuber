@@ -16,11 +16,13 @@ loop_lipsync_runtime_patched.py
 from __future__ import annotations
 
 import argparse
+import atexit
 import datetime
 import json
 import os
 import platform
 import sys
+import tempfile
 import threading
 import time
 import queue
@@ -35,6 +37,7 @@ from collections import deque
 
 import cv2
 import numpy as np
+from motionpngtuber.track_check import track_video_mismatch_warning
 from motionpngtuber.mouth_color_adjust import (
     MouthColorAdjust,
     apply_inspect_boost_3ch,
@@ -192,9 +195,10 @@ def _write_json_atomic(path: str, payload: dict) -> None:
     out_path = os.path.abspath(path)
     out_dir = os.path.dirname(out_path) or HERE
     os.makedirs(out_dir, exist_ok=True)
-    tmp_path = os.path.join(out_dir, f".tmp_{time.time_ns()}.json")
+    # mkstemp, as the GUI does: a name nobody can guess or take first.
+    fd, tmp_path = tempfile.mkstemp(prefix=".tmp_", suffix=".json", dir=out_dir)
     try:
-        with open(tmp_path, "w", encoding="utf-8") as f:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(payload, f, ensure_ascii=False, indent=2)
         os.replace(tmp_path, out_path)
     finally:
@@ -573,6 +577,15 @@ EMOTION_PRESET_PARAMS = {
     "snappy": dict(smooth_alpha=0.35, min_hold_sec=0.25, cand_stable_sec=0.12, switch_margin=0.06),
 }
 
+# --emotion-min-conf の既定値。0 は「確信度では止めない」。
+# 解析器の confidence（1 位と 2 位の確率の差）は、有声の間は 0.1188 までしか
+# 上がらない（式から求めた上限）。v1.1 で 0.45（GUI からは 0.12）の足切りを
+# 足してから、無音で neutral に戻る時のほかは、感情が切り替わらなくなっていた。
+# 切り替えは、解析器の switch_margin と保持時間（EMOTION_PRESET_PARAMS）が
+# 決める。v1.1 より前と同じ動き。
+# TODO: 要確認 - 0 より大きい値で足切りするなら、実際の声で confidence の分布を測って決める
+EMOTION_MIN_CONF_DEFAULT = 0.0
+
 
 def start_emotion_hud_gui(
     initial_text: str,
@@ -635,6 +648,62 @@ def resolve_track_path(base_track: str, calibrated_track: str, prefer_calibrated
         calibrated_track,
         prefer_calibrated=prefer_calibrated,
     )
+
+
+class EmotionAudioWindow:
+    """Microphone audio for emotion-auto: the last 0.25 s, about ten times a second.
+
+    The windows overlap, so the analyzer's clock (its hold and stability times)
+    moves by the audio that arrived since the previous window, not by the
+    window's length.  It used to move by the length, so at the default 30 fps
+    (a window every 4th frame) those times passed about twice as fast.
+    """
+
+    def __init__(
+        self,
+        samplerate: int,
+        *,
+        window_sec: float = 0.25,
+        eval_interval: float = 0.10,
+        max_sec: float = 1.2,
+    ) -> None:
+        self.samplerate = int(samplerate)
+        self.window_len = max(1, int(self.samplerate * float(window_sec)))
+        self.eval_interval = float(eval_interval)
+        self._buf = AudioChunkBuffer(max_samples=int(self.samplerate * float(max_sec)))
+        self._new_samples = 0
+        self._last_eval: float | None = None
+
+    def append(self, chunk: np.ndarray) -> None:
+        arr = np.asarray(chunk, dtype=np.float32).reshape(-1)
+        self._buf.append(arr)
+        self._new_samples += int(arr.size)
+
+    def take(self, now: float) -> tuple[np.ndarray, float] | None:
+        """Return ``(window, advance_sec)`` when a new estimate is due, else None."""
+        if self._last_eval is not None and (now - self._last_eval) < self.eval_interval:
+            return None
+        if len(self._buf) < self.window_len:
+            return None
+        self._last_eval = float(now)
+        advance_sec = float(self._new_samples) / float(self.samplerate)
+        self._new_samples = 0
+        return self._buf.tail(self.window_len), advance_sec
+
+    def estimate(self, analyzer, now: float) -> tuple[object, dict[str, float]] | None:
+        """Run the analyzer on the latest window when one is due.
+
+        Returns None when it is not due yet, else ``analyzer.update``'s
+        ``(label, info)``, or ``(None, {})`` when the analyzer fails.
+        """
+        due = self.take(now)
+        if due is None:
+            return None
+        window, advance_sec = due
+        try:
+            return analyzer.update(window, advance_sec=advance_sec)
+        except Exception:
+            return None, {}
 
 
 def resolve_emotion_auto_target(
@@ -725,6 +794,20 @@ def run(args) -> None:
     audio_resolution: dict | None = None
     audio_apply_state: dict | None = None
     allow_default_source_switch = bool(getattr(args, "linux_allow_default_source_switch", False))
+    audio_restored = False
+
+    def _restore_audio_device() -> None:
+        # Linux の --linux-allow-default-source-switch では、PulseAudio の既定の
+        # 入力をシステムごと切り替える。プロセスが終わっても残るので、起動の途中
+        # （動画・口・トラックの読み込みや、入力ストリームを開く所）で落ちた時も
+        # 戻す。atexit に登録して、下の finally と合わせて一度だけ戻す。
+        nonlocal audio_restored
+        if audio_restored:
+            return
+        audio_restored = True
+        cleanup_audio_device_resolution(audio_resolution or {}, audio_apply_state)
+
+    atexit.register(_restore_audio_device)
 
     def _resolve_input_device(*, prefer_default_source: bool = False):
         nonlocal audio_resolution, audio_apply_state, samplerate, input_channels
@@ -965,15 +1048,10 @@ def run(args) -> None:
     emo_audio_q: queue.Queue[np.ndarray] | None = None
     emo_analyzer = None
     last_auto_label = infer_label_from_set_name(current_emotion)
-    emo_buf = AudioChunkBuffer(max_samples=int(samplerate * 1.2))
-    emo_window_sec = 0.25      # 0.25秒ぶんまとめて推定
-    emo_eval_interval = 0.10   # 10Hzで推定
-    emo_window_len = 0
-    emo_last_eval = 0.0
+    emo_window = EmotionAudioWindow(int(samplerate))  # 0.25秒ぶんまとめて、10Hzで推定
     emo_last_debug = 0.0
     if emotion_auto_enabled:
         emo_audio_q = queue.Queue(maxsize=max(8, args.audio_hz * 2))
-        emo_window_len = int(samplerate * emo_window_sec)
         preset = str(args.emotion_preset or "standard").strip().lower()
         params = EMOTION_PRESET_PARAMS.get(preset, EMOTION_PRESET_PARAMS["standard"])
         try:
@@ -987,6 +1065,10 @@ def run(args) -> None:
     track_path = resolve_track_path(args.track, args.track_calibrated, prefer_calibrated=not args.no_prefer_calibrated)
     print(f"[info] track candidates: base={args.track} calibrated={args.track_calibrated}")
     print(f"[info] resolved track: {track_path}")
+    if track_path:
+        mismatch = track_video_mismatch_warning(track_path, args.loop_video)
+        if mismatch:
+            print(mismatch)
     track_prev = MouthTrack.load(track_path, prev_w, prev_h, policy=args.valid_policy)
     track_full = MouthTrack.load(track_path, full_w, full_h, policy=args.valid_policy) if vid_full is not None else None
     vid_full_auto: BgVideo | None = None
@@ -1218,19 +1300,14 @@ def run(args) -> None:
                     # drain chunks
                     while True:
                         try:
-                            emo_buf.append(emo_audio_q.get_nowait())
+                            emo_window.append(emo_audio_q.get_nowait())
                         except queue.Empty:
                             break
 
                     # evaluate at fixed interval using a window
-                    if (now - emo_last_eval) >= emo_eval_interval and len(emo_buf) >= emo_window_len:
-                        emo_last_eval = now
-                        xwin = emo_buf.tail(emo_window_len)
-
-                        try:
-                            lab, info = emo_analyzer.update(xwin)  # type: ignore[union-attr]
-                        except Exception:
-                            lab, info = None, {}
+                    emo_result = emo_window.estimate(emo_analyzer, now)
+                    if emo_result is not None:
+                        lab, info = emo_result
 
                         if lab is not None:
                             rms_db = float(info.get("rms_db", -120.0))
@@ -1479,7 +1556,28 @@ def run(args) -> None:
         if vid_full_auto is not None:
             vid_full_auto.close()
         cv2.destroyAllWindows()
-        cleanup_audio_device_resolution(audio_resolution or {}, audio_apply_state)
+        _restore_audio_device()
+
+
+_PATH_FLAGS = ("--loop-video", "--assets-dir", "--tuber-num", "--mouth-dir", "--track", "--track-calibrated")
+
+
+def _user_specified_paths(argv: list[str], args) -> bool:
+    """True if the command line chose the video, the mouth folder or the tracks.
+
+    Then the last GUI session must not replace them. ``--loop-video=clip.mp4`` (one
+    token) and abbreviations such as ``--loop-vid`` or ``--tuber-n`` count too: argparse
+    accepts an abbreviation only when it names one option, so after parsing, an option
+    that begins one of the path flags is that flag. The paths also all default to "".
+    """
+    for tok in argv:
+        name = tok.split("=", 1)[0]
+        if len(name) > 2 and name.startswith("--") and any(flag.startswith(name) for flag in _PATH_FLAGS):
+            return True
+    return any(
+        getattr(args, name, "")
+        for name in ("loop_video", "assets_dir", "mouth_dir", "track", "track_calibrated")
+    )
 
 
 def load_last_session() -> dict:
@@ -1553,7 +1651,7 @@ def parse_args():
 
     # Advanced (hidden): tweak thresholds if needed later
     ap.add_argument("--emotion-silence-db", type=float, default=-65.0, help=argparse.SUPPRESS)
-    ap.add_argument("--emotion-min-conf", type=float, default=0.45, help=argparse.SUPPRESS)
+    ap.add_argument("--emotion-min-conf", type=float, default=EMOTION_MIN_CONF_DEFAULT, help=argparse.SUPPRESS)
     ap.add_argument("--emotion-hud-font", type=int, default=28, help=argparse.SUPPRESS)
     ap.add_argument("--emotion-hud-alpha", type=float, default=0.92, help=argparse.SUPPRESS)
     ap.add_argument("--mouth-brightness", type=float, default=0.0, help=argparse.SUPPRESS)
@@ -1573,9 +1671,7 @@ def parse_args():
     args = ap.parse_args()
 
     # Auto: 引数でパス系を指定していない場合は、最後のGUIセッションを自動復元する
-    argv = sys.argv[1:]
-    path_flags = {"--loop-video", "--assets-dir", "--tuber-num", "--mouth-dir", "--track", "--track-calibrated"}
-    user_specified_paths = any(tok in path_flags for tok in argv)
+    user_specified_paths = _user_specified_paths(sys.argv[1:], args)
     auto_use_last = (not args.no_auto_last_session) and (not args.use_last_session) and (not user_specified_paths)
     use_last = args.use_last_session or auto_use_last
     if auto_use_last:

@@ -213,28 +213,30 @@ def find_stable_position_cluster(
         # フレームが少なすぎる場合はすべて使用
         return valid.copy()
     
-    valid_centers = centers[valid_indices]
-    
+    valid_centers = np.asarray(centers, dtype=np.float64)[valid_indices]
+
     # 各有効フレームについて、近くにいくつのフレームがあるかカウント
-    counts = np.zeros(len(valid_indices), dtype=np.int32)
-    for i, c in enumerate(valid_centers):
-        dists = np.linalg.norm(valid_centers - c, axis=1)
-        counts[i] = np.sum(dists <= distance_threshold)
-    
+    # （距離 distance_threshold 以下。自分も数える）。全部の組を Python の
+    # ループで比べると O(N^2) で、30fps の 20 分（36000 フレーム）で約 20 秒
+    # かかっていた。k-d 木で数えると同じ数になり、約 1.6 秒。
+    from scipy.spatial import cKDTree
+
+    counts = cKDTree(valid_centers).query_ball_point(
+        valid_centers, r=float(distance_threshold), return_length=True,
+    )
+
     # 最も密なフレームを基準にクラスタを構成
-    best_idx = np.argmax(counts)
+    best_idx = int(np.argmax(counts))
     best_center = valid_centers[best_idx]
-    
+
     # 基準点からの距離でクラスタを決定
     dists_from_best = np.linalg.norm(valid_centers - best_center, axis=1)
     cluster_valid_mask = dists_from_best <= distance_threshold
-    
+
     # 元のインデックスに変換
     cluster_mask = np.zeros(N, dtype=bool)
-    for i, orig_idx in enumerate(valid_indices):
-        if cluster_valid_mask[i]:
-            cluster_mask[orig_idx] = True
-    
+    cluster_mask[valid_indices[cluster_valid_mask]] = True
+
     return cluster_mask
 
 
@@ -500,9 +502,13 @@ class MouthSpriteExtractor:
     
     def _find_track_path(self) -> str:
         """トラックファイルを自動検索"""
-        if self.track_path and os.path.isfile(self.track_path):
+        if self.track_path:
+            # 指定されたトラックが無い時は、動画の隣の別のトラックに黙って
+            # 替えない（打ち間違いで、違うトラックの口になる）
+            if not os.path.isfile(self.track_path):
+                raise FileNotFoundError(f"Track file not found: {self.track_path}")
             return self.track_path
-        
+
         video_dir = os.path.dirname(os.path.abspath(self.video_path))
         candidates = [
             os.path.join(video_dir, "mouth_track_calibrated.npz"),
@@ -544,13 +550,21 @@ class MouthSpriteExtractor:
         
         return track_out
     
-    def analyze(self, callback=None, position_threshold: float = 50.0) -> None:
+    def analyze(
+        self,
+        callback=None,
+        position_threshold: float = 50.0,
+        select_mouths: bool = True,
+    ) -> None:
         """
         動画を解析して口情報を取得。
-        
+
         Args:
             callback: 進捗コールバック関数（文字列を受け取る）
             position_threshold: 位置クラスタリングの閾値（ピクセル）
+            select_mouths: False なら mouth_frames を作るところまで。5 種類の口の
+                自動選別（位置クラスタリング・selection・unified_size）を省く。
+                GUI は候補を自分で選ぶので使わない。
         """
         # トラックファイルを取得
         track_path = self._find_track_path()
@@ -587,7 +601,13 @@ class MouthSpriteExtractor:
         
         if callback:
             callback(f"Analyzed {len(self.mouth_frames)} frames")
-        
+
+        if not select_mouths:
+            self.cluster_mask = None
+            self.selection = None
+            self.unified_size = None
+            return
+
         # 位置クラスタリング
         centers = np.array([mf.center for mf in self.mouth_frames])
         valid_array = np.array([mf.valid for mf in self.mouth_frames])
@@ -629,24 +649,34 @@ class MouthSpriteExtractor:
         cap = cv2.VideoCapture(self.video_path)
         if not cap.isOpened():
             raise RuntimeError(f"Failed to open video: {self.video_path}")
-        
+
         unified_w, unified_h = self.unified_size
         idx_to_mf = {mf.frame_idx: mf for mf in self.mouth_frames}
-        
+
         sprites = {}
-        for name, frame_idx in self.selection.as_dict().items():
-            cap.set(cv2.CAP_PROP_POS_FRAMES, float(frame_idx))
-            ok, frame = cap.read()
-            if not ok or frame is None:
-                continue
-            
-            mf = idx_to_mf[frame_idx]
-            rgba = extract_mouth_sprite(
-                frame, mf.quad, unified_w, unified_h, feather_px
+        unreadable = []
+        try:
+            for name, frame_idx in self.selection.as_dict().items():
+                cap.set(cv2.CAP_PROP_POS_FRAMES, float(frame_idx))
+                ok, frame = cap.read()
+                if not ok or frame is None:
+                    unreadable.append(f"{name} (frame {frame_idx})")
+                    continue
+
+                mf = idx_to_mf[frame_idx]
+                rgba = extract_mouth_sprite(
+                    frame, mf.quad, unified_w, unified_h, feather_px
+                )
+                sprites[name] = rgba
+        finally:
+            cap.release()
+
+        # 読めないフレームを飛ばすと、その口形の PNG が無いまま成功して終わる
+        # （open.png が無いとライブは動かない）
+        if unreadable:
+            raise RuntimeError(
+                "Could not read the video frame for: " + ", ".join(unreadable)
             )
-            sprites[name] = rgba
-        
-        cap.release()
         return sprites
     
     def extract_sprites(
@@ -668,13 +698,13 @@ class MouthSpriteExtractor:
         """
         if self.selection is None or self.unified_size is None:
             raise RuntimeError("Must call analyze() first")
-        
+
+        # スプライトを取得（読めないフレームがあれば、フォルダを作る前に止まる）
+        sprites = self.get_preview_sprites(feather_px)
+
         # 出力ディレクトリを作成
         os.makedirs(output_dir, exist_ok=True)
-        
-        # スプライトを取得
-        sprites = self.get_preview_sprites(feather_px)
-        
+
         # ファイルに保存
         saved_paths = {}
         for name, rgba in sprites.items():

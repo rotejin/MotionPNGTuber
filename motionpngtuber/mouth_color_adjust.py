@@ -64,7 +64,13 @@ def build_edge_weight(alpha_u8: np.ndarray, edge_width_ratio: float) -> np.ndarr
     mask = np.where(alpha > 0, 255, 0).astype(np.uint8)
     k = max(1, edge_px * 2 + 1)
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
-    inner = cv2.erode(mask, kernel, iterations=1)
+    # Outside the image counts as transparent.  OpenCV's default border never
+    # erodes, so a sprite that is opaque up to its border (a fully opaque PNG,
+    # or a sprite warped to a quad with little tilt) had no edge at all: the
+    # auto colour could not sample it and edge_priority had nothing to act on.
+    inner = cv2.erode(
+        mask, kernel, iterations=1, borderType=cv2.BORDER_CONSTANT, borderValue=0,
+    )
     ring = cv2.subtract(mask, inner)
 
     blur_k = max(3, edge_px * 2 + 1)
@@ -155,9 +161,20 @@ def sample_background_ring_mean_3ch(
     bw = max(1, bx1 - bx0)
     bh = max(1, by1 - by0)
     edge_px = max(1, int(round(min(bw, bh) * float(np.clip(edge_width_ratio, 0.02, 0.20)))))
-    occ = np.where(alpha_crop >= int(alpha_threshold), 255, 0).astype(np.uint8)
     inner_px = max(1, edge_px)
     outer_px = max(inner_px + 1, edge_px * 2 + 1)
+    # The ring lies around the sprite, so look past the sprite's rectangle by
+    # outer_px.  A sprite that fills its rectangle (fully opaque, or warped to a
+    # quad with little tilt) has its whole ring outside it; inside the
+    # rectangle only, there was nothing to sample.
+    ex0 = max(0, px0 - outer_px)
+    ey0 = max(0, py0 - outer_px)
+    ex1 = min(arr.shape[1], px1 + outer_px)
+    ey1 = min(arr.shape[0], py1 + outer_px)
+    occ = np.zeros((ey1 - ey0, ex1 - ex0), dtype=np.uint8)
+    occ[py0 - ey0:py1 - ey0, px0 - ex0:px1 - ex0] = np.where(
+        alpha_crop >= int(alpha_threshold), 255, 0,
+    ).astype(np.uint8)
     k_inner = inner_px * 2 + 1
     k_outer = outer_px * 2 + 1
     inner_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_inner, k_inner))
@@ -167,7 +184,7 @@ def sample_background_ring_mean_3ch(
     ring = cv2.subtract(outer, inner).astype(np.float32) / 255.0
     if not np.any(ring > 0):
         return None
-    frame_crop = arr[py0:py1, px0:px1]
+    frame_crop = arr[ey0:ey1, ex0:ex1]
     return _mean_color_3ch(frame_crop, ring)
 
 
