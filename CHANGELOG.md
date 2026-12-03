@@ -67,6 +67,12 @@ With a mouth image that is opaque up to its border (a fully opaque PNG, or a liv
 
 On Linux with the hidden `--linux-allow-default-source-switch` (the GUI does not use it), a start-up failure after switching the default input left it switched. The README's command-line example for calibration lacked the required `--out`.
 
+### そのほか / Other
+
+- README と [SECURITY.md](.github/SECURITY.md) に、Python 3.10 のサポートが 2026 年 10 月に終わったことと、顔検出のために 3.10 から上げられないので 3.10 の一番新しい版を使うこと（Windows では `uv python install 3.10`。python.org の Windows 用のインストーラーは 3.10.11 が最後）を書いた。
+
+The README and SECURITY.md now say that Python 3.10 reached its end of life in October 2026, and that the newest 3.10 release should be used because the face detector cannot move to a newer Python (on Windows `uv python install 3.10`, as python.org's last 3.10 installer for Windows is 3.10.11).
+
 ## v0.1.2 - 2026-11-28
 
 ### セキュリティ / Security
