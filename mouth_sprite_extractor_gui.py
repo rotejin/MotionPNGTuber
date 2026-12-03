@@ -425,6 +425,7 @@ class MouthSpriteExtractorApp(tk.Tk if not _HAS_TK_DND else TkinterDnD.Tk):
         self.preview_images: Dict[str, "ImageTk.PhotoImage"] = {}
         self.unified_size: Optional[Tuple[int, int]] = None
         self.is_analyzing = False
+        self._pending_video_path: Optional[str] = None  # 解析中に選ばれた動画（終わってから切り替える）
         self.busy_mode: str = ""
         self.selected_candidate_idx = 0
         self.preview_state_code = "empty"
@@ -1920,6 +1921,17 @@ class MouthSpriteExtractorApp(tk.Tk if not _HAS_TK_DND else TkinterDnD.Tk):
     
     def _set_video(self, path: str):
         """動画パスを設定"""
+        if self.is_analyzing:
+            # 解析・自動切り抜きのワーカーは self.video_path・self.extractor・候補を
+            # 使っている。今切り替えると、前の動画の解析結果が新しい動画に付いたり、
+            # 新しい動画の解析が始まらなかったりする。終わってから切り替える。
+            waiting = self._pending_video_path is not None
+            self._pending_video_path = path
+            self.log(f"処理中のため、終わってから動画を切り替えます: {os.path.basename(path)}")
+            if not waiting:
+                self.after(200, self._apply_pending_video)
+            return
+        self._pending_video_path = None
         self._stop_player()
         self.video_path = path
         self.video_var.set(path)
@@ -1956,7 +1968,16 @@ class MouthSpriteExtractorApp(tk.Tk if not _HAS_TK_DND else TkinterDnD.Tk):
         if self.player_total_frames > 0:
             self.log("動画選択後に自動で解析を開始します...")
             self.after(50, self._on_analyze)
-    
+
+    def _apply_pending_video(self):
+        """解析中に選ばれた動画へ、解析・自動切り抜きが終わってから切り替える。"""
+        if self._pending_video_path is None:
+            return
+        if self.is_analyzing:
+            self.after(200, self._apply_pending_video)
+            return
+        self._set_video(self._pending_video_path)
+
     def _clear_candidates(self):
         """候補表示をクリア"""
         self.candidate_images = []
@@ -2017,7 +2038,8 @@ class MouthSpriteExtractorApp(tk.Tk if not _HAS_TK_DND else TkinterDnD.Tk):
             self.log("解析を開始...")
             
             self.extractor = MouthSpriteExtractor(self.video_path)
-            self.extractor.analyze(callback=self.log)
+            # 候補はこの画面で選ぶので、5 種類の自動選別（位置クラスタリング）は省く
+            self.extractor.analyze(callback=self.log, select_mouths=False)
              
             valid_frames = [mf for mf in self.extractor.mouth_frames if mf.valid]
             self.valid_frames = valid_frames
@@ -2256,7 +2278,25 @@ class MouthSpriteExtractorApp(tk.Tk if not _HAS_TK_DND else TkinterDnD.Tk):
                 self.preview_images[name] = photo
                 self.preview_labels[name].configure(image=photo, text="")
                 self.out_frame_labels[name].configure(text=f"F:{mf.frame_idx}")
-        
+
+        # 読めなかった候補を飛ばしたまま出力すると、その口形の PNG が無いまま
+        # 「出力完了」になる（open.png が無いとライブは動かない）
+        missing = [
+            f"{name}（候補{cand_idx + 1} / F:{self.candidate_frames[cand_idx].frame_idx}）"
+            for name, cand_idx in assignments.items()
+            if name not in self.preview_sprites
+        ]
+        if missing:
+            self.log("警告: 次の口形は、動画のフレームを読めませんでした: " + "、".join(missing))
+            self._set_preview_state_code("dirty")
+            messagebox.showwarning(
+                "警告",
+                "次の口形は、動画のフレームを読めませんでした。\n"
+                + "\n".join(missing)
+                + "\n\n別の候補を割り当ててから、もう一度プレビューを更新してください。",
+            )
+            return
+
         self.output_btn.configure(state=tk.NORMAL)
         self.live_test_btn.configure(state=tk.NORMAL)
         self._set_preview_state_code("ready")

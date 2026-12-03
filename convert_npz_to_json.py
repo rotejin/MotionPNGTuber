@@ -39,6 +39,12 @@ def convert_npz_to_json(npz_path: Path, output_dir: Path) -> Path:
                 "scale": float(data["calib_scale"]),
                 "rotation": float(data["calib_rotation"]),
             },
+            # quad は calibrate_mouth_track.py がキャリブ（offset/scale/rotation）を
+            # もう当てた後の値で、calibration はその記録。ブラウザの Player
+            # （MotionPNGTuber_Player の lipsync.js、applyCalibrationToQuad）は、
+            # calibrationApplied が true の時だけ、読み込んだ quad に calibration を
+            # もう一度重ねる（「適用済み」ではなく「適用せよ」の意味）。ここで true に
+            # すると、口が二重にずれる・大きくなる・回るので、false のままにする。
             "calibrationApplied": False,
             "frames": [],
         }

@@ -125,6 +125,38 @@ def _same_video_path(a: object, b: object) -> bool:
     return os.path.normcase(os.path.abspath(a_text)) == os.path.normcase(os.path.abspath(b_text))
 
 
+def _mouthless_video_path(source_video: str) -> str:
+    """『② 口消し動画生成』が書き出す口消し動画のパス（元の動画と同じフォルダ）。"""
+    full = os.path.abspath(str(source_video).strip())
+    name = os.path.splitext(os.path.basename(full))[0]
+    return os.path.join(os.path.dirname(full), f"{name}_mouthless.mp4")
+
+
+def _background_for_new_video(source_video: str) -> str:
+    """新しく選んだ動画の背景: その動画の口消し動画があればそれ、無ければ動画そのもの。"""
+    video = str(source_video or "").strip()
+    if not video:
+        return video
+    mouthless = _mouthless_video_path(video)
+    return mouthless if os.path.isfile(mouthless) else video
+
+
+def _resolve_live_background(sess: dict, source_video: str) -> tuple[str, bool]:
+    """③ ライブ実行の背景動画を、トラックと同じ動画（動画の欄）から決める。
+
+    Returns ``(background, from_session)``.  session の video は背景用（② の後は
+    口消し動画）で、source_video の動画のもの。欄の動画がそれと同じなら session の
+    video を使う。欄が別の動画に書き換えられていたら、session の video は前の動画の
+    ものなので使わない（トラックは欄の動画のフォルダから読むので、口の位置が合わ
+    なくなる）。
+    """
+    sess_video = str(sess.get("video") or "").strip()
+    sess_source = sess.get("source_video", sess.get("video", ""))
+    if sess_video and _same_video_path(sess_source, source_video):
+        return sess_video, True
+    return _background_for_new_video(source_video), False
+
+
 # ---------- GUI ----------
 class App(tk.Tk):
     def __init__(self) -> None:
@@ -233,6 +265,44 @@ class App(tk.Tk):
 
         self.after(0, self._fit_initial_window)
         self.after(100, self._poll_logs)
+
+        self._closing = False
+        self.protocol("WM_DELETE_WINDOW", self._on_close_window)
+
+    # ----- closing -----
+    def _on_close_window(self) -> None:
+        """窓の「×」: 実行中の処理を止め、ライブ用の一時フォルダを消してから閉じる。
+
+        そのまま閉じると、ワーカー（daemon）が途中で消えて後始末（finally）が走らない。
+        子のプロセス（ライブの窓とマイク・解析など）は数分残り、一時フォルダはずっと残る。
+        """
+        if self._closing:
+            return
+        worker = self.worker_thread
+        if worker is not None and worker.is_alive() and not messagebox.askyesno(
+            "終了", "処理の実行中です。止めて終了しますか？", parent=self,
+        ):
+            return
+        self._closing = True
+        self.withdraw()
+        self.stop_flag.set()
+        self.runner.force_stop()
+        self._cancel_auto_color_poll()
+        self._close_when_worker_done(time.monotonic() + 3.0)
+
+    def _close_when_worker_done(self, deadline: float) -> None:
+        """ワーカーの後始末が終わるまで（最大 3 秒）待ってから閉じる。
+
+        メインスレッドで join すると mainloop が止まり、ワーカーからの after() が
+        失敗するので、after() で待つ。
+        """
+        worker = self.worker_thread
+        if worker is not None and worker.is_alive() and time.monotonic() < deadline:
+            self.runner.force_stop()  # 止めた後に次のコマンドが始まっていても止める
+            self.after(50, lambda: self._close_when_worker_done(deadline))
+            return
+        self._cleanup_live_ipc_session()
+        self.destroy()
 
     # ----- UI -----
     def _build_ui(self) -> WidgetRefs:
@@ -1008,9 +1078,9 @@ class App(tk.Tk):
             return
         self.video_var.set(p)
         self._autofill_mouth_dir()
-        # 選択直後は video=source_video として保存（まだmouthless未生成のため）
+        # 背景（video）は、この動画の口消し動画がもうあればそれ、無ければ動画そのもの
         self._save_session({
-            "video": self.video_var.get(),
+            "video": _background_for_new_video(self.video_var.get()),
             "source_video": self.video_var.get(),
             "mouth_dir": self.mouth_dir_var.get(),
             "coverage": float(self.coverage_var.get()),
@@ -1041,11 +1111,11 @@ class App(tk.Tk):
         # session の video は背景用（② の後は口消し動画）、source_video は元の動画。
         # 口のフォルダを選んだだけで video を元の動画に戻すと、③ が口の残った動画で動き、口が二重になる。
         # 動画の欄が別の動画に書き換えられていた時だけ、新しい動画として両方を保存する
-        # （その動画の口消し動画はまだ無い）。
+        # （背景は、その動画の口消し動画があればそれ、無ければ動画そのもの）。
         sess = load_session()
         current_video = self.video_var.get()
         if not _same_video_path(sess.get("source_video", sess.get("video", "")), current_video):
-            payload["video"] = current_video
+            payload["video"] = _background_for_new_video(current_video)
             payload["source_video"] = current_video
         self._save_session(payload)
 
@@ -1210,7 +1280,7 @@ class App(tk.Tk):
             if cap.isOpened():
                 win = "preview (q/ESC=close, space=pause)"
                 paused = False
-                while True:
+                while not self.stop_flag.is_set():  # 窓を閉じた時も止まる
                     if not paused:
                         ok, frame = cap.read()
                         if not ok:
@@ -1441,8 +1511,7 @@ class App(tk.Tk):
                     )
                     return
 
-                name = os.path.splitext(os.path.basename(video))[0]
-                mouthless_mp4 = os.path.join(paths.out_dir, f"{name}_mouthless.mp4")
+                mouthless_mp4 = _mouthless_video_path(video)
 
                 plan = plan_erase(
                     base_dir=base_dir,
@@ -1547,19 +1616,27 @@ class App(tk.Tk):
                 base_dir = HERE
                 sess = load_session()
 
-                loop_video = self._resolve_loop_video(
-                    str(sess.get("video") or live_video_value),
-                )
-                if loop_video is None:
-                    return
-
+                # トラックも背景も、押した時の動画の欄の動画から決める
                 paths = self._resolve_workflow_paths(
                     require_track=True,
                     require_calibrated=False,
                     prefer_calibrated=False,
+                    source_video=live_video_value,
                 )
                 if paths is None:
                     return
+
+                background, background_from_session = _resolve_live_background(sess, paths.source_video)
+                loop_video = self._resolve_loop_video(background)
+                if loop_video is None:
+                    return
+                if not background_from_session and str(sess.get("video") or "").strip():
+                    self.log(f"[gui] 前回とは別の動画のため、背景にこの動画のものを使います: {loop_video}")
+                if _same_video_path(loop_video, paths.source_video):
+                    self.log(
+                        "[warn] 背景が口消し前の動画です（口が二重に見えます）。"
+                        "先に『② 口消し動画生成』を実行してください。"
+                    )
 
                 mouth_root = self._resolve_mouth_root_value(live_mouth_root_value)
                 if mouth_root is None:
@@ -1611,7 +1688,11 @@ class App(tk.Tk):
                     auto_color_result_path=self._auto_color_result_path,
                 )
 
-                self._save_session(plan.session_init)
+                session_payload = dict(plan.session_init)
+                if not background_from_session:
+                    # この動画を使ったことを残す（次の ③ や、mouth フォルダの選び直しで戻らない）
+                    session_payload.update({"video": loop_video, "source_video": paths.source_video})
+                self._save_session(session_payload)
                 step = plan.steps[0]
                 self.log(f"\n=== {step.label} ===")
                 self._progress_begin(1, "ライブ準備中…")
@@ -1638,7 +1719,12 @@ class App(tk.Tk):
 
 def main() -> None:
     app = App()
-    app.mainloop()
+    try:
+        app.mainloop()
+    finally:
+        # 例外（コンソールの Ctrl+C など）で抜けた時も、子のプロセスと一時フォルダを残さない
+        app.runner.force_stop()
+        app._cleanup_live_ipc_session()
 
 
 if __name__ == "__main__":

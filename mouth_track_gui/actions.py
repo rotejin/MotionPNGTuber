@@ -241,10 +241,12 @@ def build_live_cmd(
         if script_contains(runtime_py, ["--emotion-silence-db"]):
             cmd += ["--emotion-silence-db", "-65"]
         if script_contains(runtime_py, ["--emotion-min-conf"]):
-            # Keep the existing GUI tuning explicit.  The runtime's hidden
-            # default is 0.45, but the GUI has been launching emotion-auto
-            # with a looser 0.12 threshold.
-            cmd += ["--emotion-min-conf", "0.12"]
+            # 0 = do not hold the label back by confidence; the analyzer's own
+            # switch margin and hold times decide (the runtime's default too).
+            # Its confidence stays at or below 0.1188 while voiced, so the 0.12
+            # passed here before (and the old default 0.45) stopped every
+            # switch.  Passed explicitly for runtimes that still default to 0.45.
+            cmd += ["--emotion-min-conf", "0"]
         if script_contains(runtime_py, ["--emotion-hud-font"]):
             cmd += ["--emotion-hud-font", "28"]
         if script_contains(runtime_py, ["--emotion-hud-alpha"]):
