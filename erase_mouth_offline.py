@@ -49,6 +49,7 @@ import cv2
 import numpy as np
 
 from motionpngtuber.image_io import write_image_file
+from motionpngtuber.track_check import track_video_mismatch_warning
 
 
 def ensure_even_ge2(n: int) -> int:
@@ -326,11 +327,20 @@ def choose_ref_frame(track: Track) -> int:
     return int(idxs[0]) if len(idxs) else 0
 
 
-def mux_audio_ffmpeg(video_no_audio: str, src_video: str, out_path: str) -> bool:
+def mux_audio_ffmpeg(
+    video_no_audio: str,
+    src_video: str,
+    out_path: str,
+    duration: Optional[float] = None,
+) -> bool:
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         return False
-    # Copy video stream, re-encode audio to AAC (safe default), keep shortest.
+    # Copy video stream, re-encode audio to AAC (safe default).
+    # 長さは動画に合わせる。-shortest は、AAC にした音声が動画より数ミリ秒短いと（AAC の
+    # フレームの都合でよくある）、最後の動画フレームを落としていた（ループ動画のつなぎ目で
+    # 1 フレーム飛ぶ）。duration（書いた動画の長さ = 枚数 / fps）がある時は、-t でそこまでに
+    # する（音声の方が長くても、動画より長くしない）。
     cmd = [
         ffmpeg, "-y",
         "-i", video_no_audio,
@@ -340,9 +350,12 @@ def mux_audio_ffmpeg(video_no_audio: str, src_video: str, out_path: str) -> bool
         "-c:v", "copy",
         "-c:a", "aac",
         "-b:a", "192k",
-        "-shortest",
-        out_path,
     ]
+    if duration is not None and duration > 0:
+        cmd += ["-t", f"{float(duration):.6f}"]
+    else:
+        cmd += ["-shortest"]
+    cmd.append(out_path)
     try:
         subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         return True
@@ -466,6 +479,9 @@ def main() -> int:
         raise RuntimeError("invalid video size")
 
     track = load_track(track_path, vid_w, vid_h, policy=args.valid_policy)
+    mismatch = track_video_mismatch_warning(track_path, args.video)
+    if mismatch:
+        print(mismatch)
     N = track.total
 
     if total_frames <= 0:
@@ -664,6 +680,7 @@ def main() -> int:
     if use_tqdm and tqdm is not None:
         it = tqdm(it, total=n_out, desc="Erasing", unit="frame", dynamic_ncols=True)
 
+    frames_written = 0
     for i in it:
         ok, frame = cap.read()
         if not ok or frame is None:
@@ -674,6 +691,7 @@ def main() -> int:
         if args.valid_policy == "strict" and (not bool(track.valid[i])):
             # strict: leave original
             writer.write(frame)
+            frames_written += 1
             continue
 
         quad = track.filled[i]
@@ -732,6 +750,7 @@ def main() -> int:
                 raise RuntimeError(f"Failed to save debug frame: {debug_path}")
 
         writer.write(frame)
+        frames_written += 1
 
         if (tqdm is None or not use_tqdm) and ((i + 1) % 120 == 0 or i == n_out - 1):
             print(f"  {i+1}/{n_out}")
@@ -739,16 +758,47 @@ def main() -> int:
     writer.release()
     cap.release()
 
+    if 0 < frames_written < n_out and not bool(np.any(track.valid[frames_written:n_out])):
+        # 前の版の顔の追跡（face_track_anime_detector.py）は、動画のヘッダのフレーム数で
+        # トラックを作り、読めなかった末尾を「口の位置なし」のまま保存していた。ヘッダの数が
+        # 実際より多い動画では、そのトラックが動画より長い。読めなかった所に口の位置が
+        # 1 つも無いなら、読めた所までが動画の全部とみなし、前と同じく読めた枚数で書き終える。
+        print(
+            f"[warn] the video has {frames_written} readable frames but the track has {n_out}; "
+            f"the track has no mouth positions after frame {frames_written - 1}, so the video "
+            f"is taken to end there (a track from an older version of the tracking)."
+        )
+        n_out = frames_written
+
+    if frames_written < n_out:
+        # 途中で読めなくなった動画を、短いまま「書けた」ことにしない。トラックは
+        # 追跡の時に読めた枚数で作るので、普通は全部読める（足りないのは、動画が
+        # 壊れているか、別の・長い動画のトラックの時）。出力は作らず、置き換えない。
+        if tmp_dir:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+        elif os.path.isfile(out_path):
+            os.remove(out_path)  # 一時ファイルを使わない時は out_path に直接書いている（元は無かった）
+        print(
+            f"[error] could read only {frames_written} of {n_out} frames from the video; "
+            f"nothing was written to {out_path}. The video may be damaged, or the track may "
+            f"belong to another (longer) video: run the tracking again for this video."
+        )
+        return 1
+
     # mux audio if requested
     if mux_audio:
+        # 音声は、元の動画を退避（リネーム）する前に、一時フォルダの中で付ける。
+        # --out が --video と同じ時、先に退避すると、音声を取る元の動画が無くなって
+        # 無音の動画になっていた（退避していなくても、読みながら同じファイルに書く）。
+        muxed = os.path.join(str(tmp_dir), "with_audio.mp4")
+        ok = mux_audio_ffmpeg(tmp_out, args.video, muxed, duration=frames_written / fps)
         if will_overwrite:
             backup_rename_if_exists(out_path)
-        ok = mux_audio_ffmpeg(tmp_out, args.video, out_path)
+        shutil.move(muxed if ok else tmp_out, out_path)
         if ok:
             print(f"[info] wrote (with audio): {out_path}")
         else:
             # fallback: keep silent file
-            shutil.copyfile(tmp_out, out_path)
             print(f"[warn] ffmpeg mux failed; wrote silent: {out_path}")
         if tmp_dir:
             try:

@@ -187,6 +187,66 @@ class AutoColorSampleTests(unittest.TestCase):
         self.assertGreater(float(mean[0]), 80.0)
 
 
+class OpaqueUpToTheBorderTests(unittest.TestCase):
+    """口の画像が四角いっぱいに不透明な時（全面不透明の PNG や、傾きの小さい四角へ
+    貼った後のパッチ）も、縁の色・まわりの背景の色を取り、縁を優先して補正する。
+
+    前は OpenCV の既定の境界（外側は削らない・広げない）のため縁が 0 になり、色なじみ
+    自動補正は「サンプルが取れない」で失敗し、edge_priority も効かなかった。
+    """
+
+    def opaque_sprite(self) -> np.ndarray:
+        rgba = np.zeros((40, 60, 4), dtype=np.uint8)
+        rgba[..., :3] = (150, 40, 60)
+        rgba[..., 3] = 255
+        return rgba
+
+    def test_edge_weight_runs_along_the_border(self):
+        weight = build_edge_weight(np.full((40, 60), 255, np.uint8), 0.10)
+        self.assertGreater(float(weight[0, 30]), 0.5)
+        self.assertGreater(float(weight[20, 0]), 0.5)
+        self.assertEqual(float(weight[20, 30]), 0.0)
+
+    def test_mouth_edge_colour_is_sampled(self):
+        sampled = sample_colored_edge_mean_4ch(
+            self.opaque_sprite(), edge_width_ratio=0.10, color_order="RGBA", alpha_threshold=24,
+        )
+        self.assertIsNotNone(sampled)
+        mean, count = sampled  # type: ignore[misc]
+        self.assertGreater(count, 0)
+        np.testing.assert_allclose(mean, [150, 40, 60], atol=0.5)
+
+    def test_background_ring_is_taken_around_the_rectangle(self):
+        frame = np.full((120, 160, 3), (230, 200, 190), dtype=np.uint8)  # skin
+        frame[40:80, 50:110] = (150, 40, 60)  # where the opaque sprite goes
+        sampled = sample_background_ring_mean_3ch(
+            frame, self.opaque_sprite()[..., 3], 50, 40,
+            edge_width_ratio=0.10, color_order="RGB", alpha_threshold=24,
+        )
+        self.assertIsNotNone(sampled)
+        mean, _count = sampled  # type: ignore[misc]
+        np.testing.assert_allclose(mean, [230, 200, 190], atol=0.5)
+
+    def test_edge_priority_reaches_the_border(self):
+        cfg = MouthColorAdjust(brightness=30.0, color_strength=1.0, edge_priority=1.0, edge_width_ratio=0.10)
+        out = apply_mouth_color_adjust_4ch(self.opaque_sprite(), cfg, color_order="RGBA")
+        self.assertGreater(int(out[0, 30, 0]), 150)   # border: adjusted
+        self.assertEqual(int(out[20, 30, 0]), 150)    # centre: edge_priority=1 leaves it
+
+    def test_sprite_with_a_transparent_margin_samples_only_around_its_shape(self):
+        # the ring fits inside the rectangle: what lies beyond it is not read
+        frame = np.full((120, 160, 3), (10, 10, 10), dtype=np.uint8)
+        frame[30:90, 40:120] = (230, 200, 190)  # the sprite's rectangle
+        alpha = np.zeros((60, 80), dtype=np.uint8)
+        alpha[25:35, 30:50] = 255  # small mouth in the middle
+        sampled = sample_background_ring_mean_3ch(
+            frame, alpha, 40, 30, edge_width_ratio=0.10, color_order="RGB", alpha_threshold=24,
+        )
+        self.assertIsNotNone(sampled)
+        mean, _count = sampled  # type: ignore[misc]
+        np.testing.assert_allclose(mean, [230, 200, 190], atol=0.5)
+
+
 class EstimateAutoMouthColorAdjustTests(unittest.TestCase):
     def test_moves_brightness_and_warmth_toward_background(self):
         cfg, debug = estimate_auto_mouth_color_adjust(
