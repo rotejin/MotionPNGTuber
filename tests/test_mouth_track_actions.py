@@ -243,7 +243,9 @@ class BuildLiveCmdTests(unittest.TestCase):
             self.assertIn("--no-emotion-gui", cmd)
             self.assertIn("--emotion-min-conf", cmd)
             min_conf_idx = cmd.index("--emotion-min-conf")
-            self.assertEqual(cmd[min_conf_idx + 1], "0.12")
+            # The analyzer's confidence never reaches 0.12 while voiced; see
+            # tests/test_lipsync_runtime_hysteresis.py.
+            self.assertEqual(float(cmd[min_conf_idx + 1]), 0.0)
             self.assertIn("--mouth-brightness", cmd)
             self.assertIn("--mouth-inspect-boost", cmd)
             self.assertIn("--mouth-ipc-token", cmd)

@@ -356,6 +356,133 @@ class PickMouthDirSessionTests(unittest.TestCase):
         self.assertFalse(_same_video_path(self.source, self.mouthless))
 
 
+class LiveBackgroundTests(unittest.TestCase):
+    """③ ライブ実行の背景動画とトラックは、同じ動画（動画の欄）から決める。
+
+    前は背景を session の video（前に ② をした動画の口消し動画）から、トラックを
+    動画の欄の動画のフォルダから読んでいた。欄に別の動画を打ち込むと、別々の動画の
+    背景とトラックで動き、口の位置が合わなかった。
+    """
+
+    def setUp(self) -> None:
+        import mouth_track_gui.state as state
+
+        self.state = state
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        patcher = mock.patch.object(state, "LAST_SESSION_FILE", os.path.join(tmp.name, "session.json"))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.root = tmp.name
+        self.a = self.make_video("a", "clip_a.mp4", mouthless=True)
+        self.b = self.make_video("b", "clip_b.mp4", mouthless=False)
+        self.mouth_dir = os.path.join(self.root, "mouth")
+        os.mkdir(self.mouth_dir)
+
+    def make_video(self, folder: str, name: str, *, mouthless: bool) -> str:
+        d = os.path.join(self.root, folder)
+        os.mkdir(d)
+        paths = [os.path.join(d, name), os.path.join(d, "mouth_track.npz")]
+        if mouthless:
+            paths.append(os.path.join(d, name.replace(".mp4", "_mouthless.mp4")))
+        for path in paths:
+            with open(path, "wb") as f:
+                f.write(b"x")
+        return paths[0]
+
+    @staticmethod
+    def mouthless(video: str) -> str:
+        return video.replace(".mp4", "_mouthless.mp4")
+
+    def test_resolve_live_background(self):
+        from mouth_track_gui.app import _resolve_live_background
+
+        after_erase = {"video": self.mouthless(self.a), "source_video": self.a}
+        # 同じ動画: session の背景（② の口消し動画）
+        self.assertEqual(_resolve_live_background(after_erase, self.a), (self.mouthless(self.a), True))
+        # 欄が別の動画で、その口消し動画が無い: その動画そのもの（前の動画の口消し動画は使わない）
+        self.assertEqual(_resolve_live_background(after_erase, self.b), (self.b, False))
+        # 欄が別の動画で、その口消し動画がある: その口消し動画
+        self.assertEqual(
+            _resolve_live_background({"video": self.b, "source_video": self.b}, self.a),
+            (self.mouthless(self.a), False),
+        )
+        # source_video が無い古い session
+        self.assertEqual(_resolve_live_background({"video": self.a}, self.a), (self.a, True))
+        self.assertEqual(_resolve_live_background({}, self.b), (self.b, False))
+
+    def run_live(self, field_video: str) -> tuple[dict, mock.Mock]:
+        fake = mock.MagicMock()
+        fake.video_var = DummyVar(field_video)
+        fake.mouth_dir_var = DummyVar(self.mouth_dir)
+        fake.character_var = DummyVar("")
+        fake.audio_device_var = DummyVar(0)
+        fake.audio_device_spec_var = DummyVar("")
+        fake.emotion_preset_var = DummyVar("標準")
+        fake.emotion_hud_var = DummyVar(False)
+        fake._start_worker = lambda fn: fn()
+        fake._resolve_workflow_paths = lambda **kw: App._resolve_workflow_paths(fake, **kw)
+        fake._resolve_loop_video = lambda v: App._resolve_loop_video(fake, v)
+        fake._resolve_mouth_root_value = lambda v: v
+        fake._resolve_character_for_action_value = lambda *_a: "Default"
+        fake._save_session = lambda payload: App._save_session(fake, payload)
+        fake._run_cmd_stream_result.return_value = RunResult(returncode=0, was_stopped=False)
+        plan = SimpleNamespace(
+            session_init={"character": "Default"},
+            steps=[SimpleNamespace(label="ライブ実行", cmd=["python"], cwd=self.root, allow_soft_stop=True)],
+        )
+        with (
+            mock.patch("mouth_track_gui.app.plan_live", return_value=plan) as plan_live,
+            mock.patch("mouth_track_gui.app.resolve_runtime_script", return_value="runtime.py"),
+            mock.patch("mouth_track_gui.app.script_contains", return_value=True),
+            mock.patch("mouth_track_gui.app.create_live_ipc_session"),
+        ):
+            App.on_live_run(fake)
+        fake._show_error.assert_not_called()
+        plan_live.assert_called_once()
+        return plan_live.call_args.kwargs, fake
+
+    def test_same_video_uses_the_mouthless_video_from_erase(self):
+        self.state.save_session({"video": self.mouthless(self.a), "source_video": self.a})
+
+        kw, _fake = self.run_live(self.a)
+
+        self.assertEqual(kw["loop_video"], self.mouthless(self.a))
+        self.assertEqual(kw["track_npz"], os.path.join(os.path.dirname(self.a), "mouth_track.npz"))
+
+    def test_other_video_typed_into_the_field_uses_its_own_background_and_track(self):
+        self.state.save_session({"video": self.mouthless(self.a), "source_video": self.a})
+
+        kw, fake = self.run_live(self.b)
+
+        self.assertEqual(kw["loop_video"], self.b)
+        self.assertEqual(kw["track_npz"], os.path.join(os.path.dirname(self.b), "mouth_track.npz"))
+        logs = " / ".join(str(c.args[0]) for c in fake.log.call_args_list)
+        self.assertIn("背景が口消し前の動画です", logs)
+        # 次の ③ や mouth フォルダの選び直しでも、この動画のままにする
+        sess = self.state.load_session()
+        self.assertEqual((sess["video"], sess["source_video"]), (self.b, self.b))
+        self.assertEqual(sess["character"], "Default")
+
+    def test_pick_video_with_an_existing_mouthless_video_keeps_it_as_background(self):
+        fake = mock.MagicMock()
+        fake.video_var = DummyVar("")
+        fake.mouth_dir_var = DummyVar(self.mouth_dir)
+        fake.coverage_var = DummyVar(0.6)
+        fake.pad_var = DummyVar(2.1)
+        fake.audio_device_var = DummyVar(0)
+        fake.audio_device_spec_var = DummyVar("")
+        fake.character_var = DummyVar("Default")
+        fake.emotion_preset_var = DummyVar("標準")
+        fake.emotion_hud_var = DummyVar(False)
+        fake._save_session = lambda payload: App._save_session(fake, payload)
+        for video, background in ((self.a, self.mouthless(self.a)), (self.b, self.b)):
+            with mock.patch("mouth_track_gui.app.filedialog.askopenfilename", return_value=video):
+                App.on_pick_video(fake)
+            sess = self.state.load_session()
+            self.assertEqual((sess["video"], sess["source_video"]), (background, video))
+
+
 class CloseWindowTests(unittest.TestCase):
     """Closing the window (×) stops the running step and removes the live temp folder.
 

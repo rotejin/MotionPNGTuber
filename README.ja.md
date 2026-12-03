@@ -469,7 +469,7 @@ python -m http.server 8000 --bind 127.0.0.1
 uv run python auto_mouth_track_v2.py --video loop.mp4 --out mouth_track.npz
 
 # キャリブレーション
-uv run python calibrate_mouth_track.py --video loop.mp4 --track mouth_track.npz --sprite open.png
+uv run python calibrate_mouth_track.py --video loop.mp4 --track mouth_track.npz --sprite open.png --out mouth_track_calibrated.npz
 
 # 口消し動画生成
 uv run python auto_erase_mouth.py --video loop.mp4 --track mouth_track_calibrated.npz --out loop_mouthless.mp4
