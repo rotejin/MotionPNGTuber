@@ -37,7 +37,7 @@ jobs:
           persist-credentials: false
 
       - name: uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
 
       # sounddevice needs PortAudio, which does not start without a sound server
       # (import sounddevice fails), and the GUI build of OpenCV needs libGL.
@@ -75,7 +75,7 @@ jobs:
           persist-credentials: false
 
       - name: uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
 
       # Fails on any known vulnerability except the reviewed ones that cannot be fixed
       # here (REVIEWED in tools/audit.py; see .github/SECURITY.md).
